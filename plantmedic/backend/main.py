@@ -6,6 +6,7 @@ from PIL import Image
 import io
 import os
 import json
+import math
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 
 import tensorflow as tf
@@ -71,6 +72,56 @@ def preprocess_image(image_bytes):
     img_array = np.expand_dims(img_array, axis=0)
     return img_array
 
+def validate_image_is_leaf(image_bytes: bytes) -> bool:
+    """Run a set of lightweight checks to decide if the image likely contains a plant leaf."""
+    try:
+        pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        arr = np.asarray(pil)
+        if arr.size == 0: return False
+
+        # 1. Green ratio check (Hue 35-85)
+        hsv = pil.convert("HSV")
+        arr_hsv = np.asarray(hsv)
+        h = arr_hsv[:, :, 0].astype("int")
+        s = arr_hsv[:, :, 1].astype("int")
+        v = arr_hsv[:, :, 2].astype("int")
+        low_h, high_h = int(35 / 360.0 * 255), int(85 / 360.0 * 255)
+        green_mask = (h >= low_h) & (h <= high_h) & (s > 50) & (v > 30)
+        green_ratio = float(np.count_nonzero(green_mask) / (arr_hsv.shape[0] * arr_hsv.shape[1]))
+
+        # 2. Skin ratio check (Prevent humans/hands from passing)
+        r = arr[:, :, 0].astype(int)
+        g_ch = arr[:, :, 1].astype(int)
+        b = arr[:, :, 2].astype(int)
+        skin_mask = (r > 95) & (g_ch > 40) & (b > 20) & ((r - g_ch) > 15) & (r > b)
+        skin_ratio = float(np.count_nonzero(skin_mask) / (arr.shape[0] * arr.shape[1]))
+
+        if skin_ratio > 0.05 or green_ratio < 0.015:
+            return False
+
+        # 3. Blur & Edge calculation
+        gray = pil.convert("L")
+        a = np.asarray(gray).astype("float32")
+        gx = np.abs(np.diff(a, axis=1))
+        gy = np.abs(np.diff(a, axis=0))
+        
+        gx_pad = np.pad(gx, ((0, 0), (0, 1)), mode='constant')
+        gy_pad = np.pad(gy, ((0, 1), (0, 0)), mode='constant')
+        
+        # Blur score
+        g = gx_pad + gy_pad
+        score = np.var(g)
+        blur_score = float(1.0 - (1.0 / (1.0 + score / 100.0))) if score >= 0 else 0.0
+
+        # Edge strength
+        mag = np.sqrt(gx_pad**2 + gy_pad**2)
+        edge_strength = float(1.0 - math.exp(-(float(np.mean(mag)) if mag.size else 0.0) / 10.0))
+
+        weighted_score = 0.6 * min(1.0, green_ratio / 0.05) + 0.3 * edge_strength + 0.1 * blur_score
+        return (weighted_score >= 0.55 and edge_strength > 0.12 and blur_score > 0.06)
+    except Exception:
+        return False
+
 @app.get("/")
 async def root():
     return {
@@ -104,6 +155,16 @@ async def predict(file: UploadFile = File(...)):
     try:
         # Read and process image
         image_bytes = await file.read()
+        
+        # Verify if the image is a valid leaf before predicting
+        if not validate_image_is_leaf(image_bytes):
+            return JSONResponse({
+                "success": False,
+                "predicted_class": "invalid_image",
+                "confidence": 0.0,
+                "treatment_en": "Invalid image. Please upload a clear image of a plant leaf only."
+            })
+            
         img_array = preprocess_image(image_bytes)
         
         # Run prediction
@@ -151,6 +212,16 @@ async def predict_base64(data: dict):
             image_data = image_data.split("base64,")[1]
         
         image_bytes = base64.b64decode(image_data)
+        
+        # Verify if the image is a valid leaf before predicting
+        if not validate_image_is_leaf(image_bytes):
+            return JSONResponse({
+                "success": False,
+                "predicted_class": "invalid_image",
+                "confidence": 0.0,
+                "treatment_en": "Invalid image. Please upload a clear image of a plant leaf only."
+            })
+            
         img_array = preprocess_image(image_bytes)
         
         predictions = model.predict(img_array)

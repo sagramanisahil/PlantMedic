@@ -21,16 +21,16 @@ try {
   app = initializeApp(firebaseConfig)
   auth = getAuth(app)
   db = getFirestore(app)
-  
+
   // Configure auth settings
   auth.languageCode = 'en'
-  
+
   // Enable Email/Password authentication
   auth.settings = {
     signInFlow: 'popup',
     persistence: 'local'
   }
-  
+
   console.log('Firebase initialized successfully:', {
     projectId: firebaseConfig.projectId,
     authDomain: firebaseConfig.authDomain,
@@ -83,11 +83,16 @@ export const loadChatsFromFirestore = async (userId) => {
 
 export const saveScanToFirestore = async (userId, result) => {
   try {
+    if (!db) return null;
+
     const scanId = `scan-${Date.now()}`
+    const diseaseName = result.disease || result.predicted_class || 'Unknown';
+    const conf = typeof result.confidence === 'number' ? result.confidence : 0;
+
     await setDoc(doc(db, `users/${userId}/scans/${scanId}`), {
-      disease: result.predicted_class || result.disease,
-      confidence: result.confidence,
-      healthy: result.predicted_class?.includes("healthy") || false,
+      disease: diseaseName,
+      confidence: conf,
+      healthy: Boolean(diseaseName.toLowerCase().includes("healthy")),
       timestamp: new Date(),
       createdAt: new Date().toISOString(),
       id: scanId
@@ -95,7 +100,8 @@ export const saveScanToFirestore = async (userId, result) => {
     return scanId
   } catch (error) {
     console.error('Error saving scan to Firestore:', error)
-    throw error
+    // Fix 3: Return null instead of throwing so UI doesn't get stuck at "analyzing"
+    return null
   }
 }
 
